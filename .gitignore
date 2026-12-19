@@ -1,0 +1,8 @@
+.env
+blocked_ips.txt
+soc-agent.service
+venv/
+__pycache__/
+*.pyc
+*.bak
+*.tar.gz
