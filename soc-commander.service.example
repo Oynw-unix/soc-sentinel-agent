@@ -1,0 +1,13 @@
+[Unit]
+Description=SOC Sentinel Discord Commander
+After=network.target
+
+[Service]
+User=root
+WorkingDirectory=/home/<USER>/soc-agent
+ExecStart=/home/<USER>/soc-agent/venv/bin/python3 /home/<USER>/soc-agent/commander.py
+Restart=always
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

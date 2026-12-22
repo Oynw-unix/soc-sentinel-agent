@@ -1,8 +1,15 @@
 .env
+*.bak
+*.db
+incidents.db
 blocked_ips.txt
-soc-agent.service
+allowlist.txt
+blocklist.txt
 venv/
 __pycache__/
 *.pyc
-*.bak
+*.log
 *.tar.gz
+byedpi-*.tar.gz
+soc-agent.service
+soc-commander.service

@@ -1,117 +1,77 @@
 # SOC Sentinel AI
 
-A Linux intrusion-detection agent that watches SSH login attempts, uses a
-local LLM to decide if an attacker is real, checks their reputation online,
-blocks them at the kernel firewall level, and pings your Discord.
+Linux IDS/IPS: watches SSH login attempts, blocks confirmed brute-force IPs
+with iptables via a fast deterministic Python path, stores incidents in
+SQLite, alerts Discord. Uncertain events go to a background Tier-3 LLM
+analyst (Ollama/Qwen3). Discord bot provides remote control.
 
-## How it works
+## Architecture (v1.2)
 
-```
-auth.log → regex pre-filter → Qwen3 tool loop → AbuseIPDB → iptables DROP → Discord
-```
+- Watcher (1s loop): tracks inode + file size (logrotate safe)
+- Extract real source IP: LAST `from <IP> port <N>` (anti username-IP injection)
+- Sliding window FAILED_EVENTS (300s)
+- Fast Path (Python, <1s): cache memory -> SQLite -> AbuseIPDB API (24h TTL);
+  policy failed >= 3 OR abuse_score >= 75; iptables -w -I INPUT -s <IP> -j DROP;
+  SQLite incident; Discord webhook alert
+- Background Tier-3 Analyst (LLM): structured JSON only; deep report +
+  human-review alert; optional auto-block (LLM_AUTO_BLOCK=false)
+- Commander (Discord bot): obeys only DISCORD_OWNER_ID;
+  !soc status|last|block|unblock ; reply unblock to alert
 
-1. **Watch** — `agent.py` runs as a systemd service as root (required for
-   `/var/log/auth.log` and `iptables`). It reads `/var/log/auth.log` every
-   5 seconds from the end of the file.
-2. **Pre-filter** — plain string matching (`Failed password`,
-   `Invalid user`) drops noise like CRON before the model is called.
-3. **Extract IPs** — regex pulls the real IPv4s and failed-attempt counts
-   into a set (`VALID_BATCH_IPS`) so the AI never invents an IP.
-4. **Reason** — the filtered batch goes to your local LLM (any tool-calling
-   model, e.g. `qwen3:14b`) over LAN or localhost. The model runs a
-   tool-calling loop: `analyze_failed_logins → check_ip_reputation →
-   block_ip_firewall → send_discord_alert`.
-5. **Enforce + alert** — if AbuseIPDB score `>= 75` or failed attempts
-   `>= 3`, the IP is blocked with `iptables -I INPUT -s <IP> -j DROP`,
-   and a Discord webhook alert is sent (optionally through a local
-   SOCKS5 proxy for ISPs that block Discord).
+## Security Guardrails
 
-## Security guardrails
+- Last-match IP extraction (prevents username IP injection)
+- Structured JSON to LLM only (no raw logs/usernames)
+- Thresholds enforced in Python, not prompts
+- ipaddress.is_global for private/reserved/CGNAT protection
+- allowlist.txt / blocklist.txt files
+- Discord allowed_mentions: {"parse": []}
+- .env gitignored; DRY_RUN="true" in .env.example
 
-An LLM can hallucinate, so `block_ip_firewall()` refuses to ban any IP unless:
+## Files
 
-- it is a valid IPv4 address,
-- it actually appears in `VALID_BATCH_IPS` (the real IPs from this batch),
-- it is **not** private/local (`127.`, `10.`, `172.16-31.`, `192.168.`).
+- agent.py — watcher, fast-path worker, background analyst
+- intel.py — IP parsing, reputation cache, iptables, SQLite, Discord webhook
+- commander.py — Discord bot remote control
+- incidents.py — SQLite schema/helpers
+- soc-agent.service.example / soc-commander.service.example
+- requirements.txt / .env.example / .gitignore
 
-This also prevents the agent from banning your own local network.
+## Install
 
-## Prerequisites
-
-- Debian or Ubuntu
-- Python 3.10+
-- root/sudo (required for `auth.log` and `iptables`)
-- Ollama reachable locally or on LAN, with a tool-calling model
-  (e.g. `qwen3:14b`, `llama3.1:8b`). Tested with `qwen3:14b`.
-- AbuseIPDB API key (free tier)
-- Discord webhook URL
-
-### Optional: DPI-blocked ISPs (e.g. Türkiye)
-
-If direct HTTPS to Discord fails (`SSLError` / `ConnectionResetError`),
-run a local SOCKS5 DPI-bypass proxy such as
-[ByeDPI](https://github.com/hufrea/byedpi) or `ciadpi` on `127.0.0.1:1080`,
-then set in `.env`:
-
-```env
-USE_SOCKS_PROXY="true"
-SOCKS_PROXY_URL="socks5h://127.0.0.1:1080"
-```
-
-Only the Discord webhook goes through the proxy — Ollama and AbuseIPDB stay direct.
-
-## Installation
-
-```bash
 git clone <your-repo-url>
 cd soc-sentinel-agent
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 cp .env.example .env
-nano .env   # fill in your API key, webhook, Ollama URL
+# set ABUSEIPDB_API_KEY, DISCORD_WEBHOOK_URL, OLLAMA_URL, DRY_RUN="false"
 sudo ./venv/bin/python3 agent.py
-```
 
-`requirements.txt` contains only external packages: `openai`, `requests`,
-`PySocks`, `python-dotenv`. Never add stdlib modules (`os`, `re`, `json`,
-`time`, `ipaddress`, `subprocess`) — pip will crash trying to download them.
+## systemd
 
-`.env` variables: `OLLAMA_URL`, `MODEL_NAME`, `ABUSEIPDB_API_KEY`,
-`DISCORD_WEBHOOK_URL`, `USE_SOCKS_PROXY`, `SOCKS_PROXY_URL`.
-`.env` and `blocked_ips.txt` must be in `.gitignore`.
-
-## Run as a service
-
-Copy `soc-agent.service.example` to `/etc/systemd/system/soc-agent.service`,
-replace `<USER>` with your username. `ExecStart=` must call the venv python
-explicitly:
-
-```
-ExecStart=/home/<USER>/soc-agent/venv/bin/python3 /home/<USER>/soc-agent/agent.py
-```
-
-Then:
-
-```bash
+Copy soc-agent.service.example -> /etc/systemd/system/soc-agent.service
+and soc-commander.service.example -> soc-commander.service, replace <USER>,
+ensure ExecStart uses /home/<USER>/soc-agent/venv/bin/python3.
 sudo systemctl daemon-reload
-sudo systemctl enable --now soc-agent
-```
+sudo systemctl enable --now soc-agent soc-commander
 
-## Troubleshooting & emergency reset
+## Config (.env)
 
-```bash
-journalctl -u soc-agent -f          # follow agent logs
-sudo timedatectl set-ntp true       # fix VM clock drift (breaks apt/TLS)
-sudo iptables -F INPUT              # flush all firewall bans
-```
+DRY_RUN, MIN_FAILED_ATTEMPTS=3, MIN_ABUSE_SCORE=75,
+FAILED_WINDOW_SECONDS=300, ABUSE_CACHE_TTL=86400,
+ALLOWLIST_FILE, BLOCKLIST_FILE, INCIDENTS_DB=incidents.db,
+IP_COOLDOWN_SECONDS=3, OLLAMA_KEEP_ALIVE=24h,
+ANALYST_ENABLED=true, ANALYST_ON_SKIPPED=true,
+LLM_AUTO_BLOCK=false, LLM_AUTO_BLOCK_MIN_SCORE=40,
+DISCORD_BOT_TOKEN, DISCORD_COMMAND_CHANNEL_ID, DISCORD_OWNER_ID,
+USE_SOCKS_PROXY, SOCKS_PROXY_URL (Discord only).
 
-## Repo layout
+## Troubleshooting
 
-```
-agent.py                    # log watcher + LLM tool loop
-intel.py                    # AbuseIPDB, iptables, Discord webhook
-soc-agent.service.example   # systemd unit template
-requirements.txt
-.env.example
-.gitignore
-```
+journalctl -u soc-agent -f
+journalctl -u soc-commander -f
+sudo timedatectl set-ntp true
+sudo iptables -L INPUT -n --line-numbers
+sudo iptables -F INPUT
+
+Known limitation: bans permanent until unblock/flush/reboot (planned ipset TTL).
